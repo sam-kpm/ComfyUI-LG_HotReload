@@ -289,6 +289,10 @@ class DebouncedHotReloader(FileSystemEventHandler):
 
                 module_path = os.path.join(CUSTOM_NODE_ROOT[0], module_name)
 
+                # Determine the RELATIVE_PYTHON_MODULE prefix used by load_custom_node
+                # for all classes belonging to this package (V1 and V3).
+                expected_module_prefix = "custom_nodes.{}".format(module_name)
+
                 # 收集需要重新加载的所有模块
                 modules_to_reload = set()
                 for name, module in list(sys.modules.items()):
@@ -402,26 +406,32 @@ class DebouncedHotReloader(FileSystemEventHandler):
                     print(f'\033[91m[LG_HotReload] 重新注册模块失败: {str(e)}\033[0m')
                     traceback.print_exc()
 
-                # 确保节点被正确注册到全局的 NODE_CLASS_MAPPINGS 中
+                # Identify nodes now registered for this module (V1 and V3).
+                # load_custom_node sets RELATIVE_PYTHON_MODULE on every class it
+                # registers, so this works regardless of which API the module uses.
+                new_node_ids: set[str] = {
+                    node_id
+                    for node_id, node_cls in nodes.NODE_CLASS_MAPPINGS.items()
+                    if getattr(node_cls, "RELATIVE_PYTHON_MODULE", "").startswith(expected_module_prefix)
+                }
+
+                # Remove any node IDs that belonged to this module but were not
+                # re-registered (i.e. nodes deleted from the source). We do this
+                # after a successful reload so a failed reload never wipes nodes.
+                for node_id in list(nodes.NODE_CLASS_MAPPINGS.keys()):
+                    node_cls = nodes.NODE_CLASS_MAPPINGS[node_id]
+                    if (getattr(node_cls, "RELATIVE_PYTHON_MODULE", "").startswith(expected_module_prefix)
+                            and node_id not in new_node_ids):
+                        nodes.NODE_CLASS_MAPPINGS.pop(node_id, None)
+                        nodes.NODE_DISPLAY_NAME_MAPPINGS.pop(node_id, None)
+
+                for node_id in new_node_ids:
+                    RELOADED_CLASS_TYPES[node_id] = 3
+
+                # V1 only: re-apply NODE_DISPLAY_NAME_MAPPINGS as a safety net.
                 module = sys.modules.get(module_name)
-                if module and hasattr(module, 'NODE_CLASS_MAPPINGS'):
-                    # 先清理旧的节点映射
-                    for name in list(nodes.NODE_CLASS_MAPPINGS.keys()):
-                        if name in module.NODE_CLASS_MAPPINGS:
-                            del nodes.NODE_CLASS_MAPPINGS[name]
-
-                    # 重新注册节点
-                    for name, node_cls in module.NODE_CLASS_MAPPINGS.items():
-                        nodes.NODE_CLASS_MAPPINGS[name] = node_cls
-                        node_cls.RELATIVE_PYTHON_MODULE = f"custom_nodes.{module_name}"
-
-                    if hasattr(module, 'NODE_DISPLAY_NAME_MAPPINGS'):
-                        nodes.NODE_DISPLAY_NAME_MAPPINGS.update(module.NODE_DISPLAY_NAME_MAPPINGS)
-
-                # 更新节点类型
-                if module and hasattr(module, 'NODE_CLASS_MAPPINGS'):
-                    for key in module.NODE_CLASS_MAPPINGS.keys():
-                        RELOADED_CLASS_TYPES[key] = 3
+                if module and hasattr(module, "NODE_DISPLAY_NAME_MAPPINGS"):
+                    nodes.NODE_DISPLAY_NAME_MAPPINGS.update(module.NODE_DISPLAY_NAME_MAPPINGS)
                 # 重新注册API路由（到动态路由表）
                 register_module_routes(module_name, sys_module_name)
 
@@ -443,7 +453,6 @@ class DebouncedHotReloader(FileSystemEventHandler):
             return
         self.handle_file_event(event.src_path)
     def handle_file_event(self, file_path: str):
-        
         if not any(ext == '*' for ext in HOTRELOAD_EXTENSIONS):
             if not any(file_path.endswith(ext) for ext in HOTRELOAD_EXTENSIONS):
                 return
@@ -457,7 +466,7 @@ class DebouncedHotReloader(FileSystemEventHandler):
             return
         self.schedule_reload(root_dir, file_path)
     def on_modified(self, event):
-        
+
         if event.is_directory:
             return
         self.handle_file_event(event.src_path)
@@ -477,7 +486,6 @@ class DebouncedHotReloader(FileSystemEventHandler):
             timer.start()
 
     def check_and_reload(self, module_name: str, scheduled_time: float, file_path: str):
-
         with self.__lock:
             if self.__last_modified[module_name] != scheduled_time:
                 return
@@ -487,29 +495,32 @@ class DebouncedHotReloader(FileSystemEventHandler):
                 print(f"\033[93m[LG_HotReload] Module {module_name} was recently reloaded, skipping...\033[0m")
                 return
         try:
-            # 获取重载前的节点信息
-            old_nodes = set()
-            old_module = sys.modules.get(module_name)
-            if old_module and hasattr(old_module, 'NODE_CLASS_MAPPINGS'):
-                old_nodes = set(old_module.NODE_CLASS_MAPPINGS.keys())
+            # Collect the set of node IDs registered by this module before reloading.
+            # Checks nodes.NODE_CLASS_MAPPINGS via RELATIVE_PYTHON_MODULE so that both
+            # V1 (NODE_CLASS_MAPPINGS) and V3 (comfy_entrypoint) modules are covered.
+            expected_module_prefix = "custom_nodes.{}".format(module_name)
+            old_nodes: set[str] = {
+                node_id
+                for node_id, node_cls in nodes.NODE_CLASS_MAPPINGS.items()
+                if getattr(node_cls, "RELATIVE_PYTHON_MODULE", "").startswith(expected_module_prefix)
+            }
 
             # 重载模块
             self.__reload(module_name)
 
-            # 添加调试信息
-            print(f'\033[94m[LG_HotReload] 检查节点注册状态:\033[0m')
-            module = sys.modules.get(module_name)
-            if module and hasattr(module, 'NODE_CLASS_MAPPINGS'):
-                for node_class in module.NODE_CLASS_MAPPINGS.keys():
-                    if node_class in nodes.NODE_CLASS_MAPPINGS:
-                        print(f'\033[92m[LG_HotReload] 节点 {node_class} 已成功注册\033[0m')
-                    else:
-                        print(f'\033[91m[LG_HotReload] 节点 {node_class} 注册失败\033[0m')
+            # Collect registered node IDs after reload using the same approach.
+            new_nodes: set[str] = {
+                node_id
+                for node_id, node_cls in nodes.NODE_CLASS_MAPPINGS.items()
+                if getattr(node_cls, "RELATIVE_PYTHON_MODULE", "").startswith(expected_module_prefix)
+            }
 
-            # 获取重载后的节点信息
-            new_nodes = set()
-            if module and hasattr(module, 'NODE_CLASS_MAPPINGS'):
-                new_nodes = set(module.NODE_CLASS_MAPPINGS.keys())
+            # Log registration status for every node belonging to this module.
+            print(f'\033[94m[LG_HotReload] 检查节点注册状态:\033[0m')
+            for node_id in new_nodes:
+                print(f'\033[92m[LG_HotReload] 节点 {node_id} 已成功注册\033[0m')
+            for node_id in old_nodes - new_nodes:
+                print(f'\033[91m[LG_HotReload] 节点 {node_id} 注册失败\033[0m')
 
             # 计算节点变化
             added_nodes = new_nodes - old_nodes
